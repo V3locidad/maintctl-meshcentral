@@ -404,6 +404,122 @@ function consumeDownloadToken(t) {
 // install d'un seul .inf dépasse rarement 60s, donc 10 min est très large.
 const STALE_RUN_MS = 10 * 60 * 1000;
 
+// ---- DelProf2 (Helge Klein, gratuit) ----
+// Le serveur télécharge lui-même la version officielle au premier besoin,
+// vérifie son empreinte SHA-256 et la garde dans bin/ (dossier conservé par
+// les mises à jour du plugin). Les postes la récupèrent ensuite depuis le
+// serveur MeshCentral, sans accès Internet de leur côté.
+const DELPROF2_VERSION = '1.6.0';
+const DELPROF2_URL = 'https://helgeklein.com/files/DelProf2/current/Delprof2%201.6.0.zip';
+const DELPROF2_SHA256 = 'b456e05c6825dea9f854e3ae37deb36e7f5f2d847fc2c7f053327559a9414ed6';
+const DELPROF2_MAX_BYTES = 5 * 1024 * 1024;
+const delprof2State = { waiting: null, lastError: '', lastErrorAt: 0, info: null };
+
+function delprof2Path() { return path.join(__dirname, 'bin', 'DelProf2.exe'); }
+
+// Extrait un fichier d'une archive zip (stockée ou compressée « deflate »),
+// sans dépendance : lecture du répertoire central puis de l'entrée locale.
+function extractZipEntry(zip, wantedName) {
+    const zlib = require('zlib');
+    let eocd = -1;
+    for (let i = zip.length - 22; i >= Math.max(0, zip.length - 65557); i--) {
+        if (zip.readUInt32LE(i) === 0x06054b50) { eocd = i; break; }
+    }
+    if (eocd < 0) throw new Error('archive zip invalide');
+    const count = zip.readUInt16LE(eocd + 10);
+    let p = zip.readUInt32LE(eocd + 16);
+    for (let n = 0; n < count; n++) {
+        if (zip.readUInt32LE(p) !== 0x02014b50) throw new Error('répertoire zip invalide');
+        const method = zip.readUInt16LE(p + 10);
+        const compSize = zip.readUInt32LE(p + 20);
+        const nameLen = zip.readUInt16LE(p + 28), extraLen = zip.readUInt16LE(p + 30), commentLen = zip.readUInt16LE(p + 32);
+        const local = zip.readUInt32LE(p + 42);
+        const name = zip.slice(p + 46, p + 46 + nameLen).toString('utf8');
+        p += 46 + nameLen + extraLen + commentLen;
+        if (name.split('/').pop().toLowerCase() !== wantedName.toLowerCase()) continue;
+        if (zip.readUInt32LE(local) !== 0x04034b50) throw new Error('entrée zip invalide');
+        const start = local + 30 + zip.readUInt16LE(local + 26) + zip.readUInt16LE(local + 28);
+        const data = zip.slice(start, start + compSize);
+        if (method === 0) return Buffer.from(data);
+        if (method === 8) return zlib.inflateRawSync(data);
+        throw new Error('compression zip non gérée (' + method + ')');
+    }
+    throw new Error(wantedName + ' absent de l’archive');
+}
+
+function httpsGetBuffer(url, redirects, cb) {
+    let done = false;
+    const finish = (err, buf) => { if (!done) { done = true; cb(err, buf); } };
+    let req;
+    try {
+        req = require('https').get(url, { timeout: 30000, headers: { 'User-Agent': 'maintctl-meshcentral' } }, (resp) => {
+            const code = resp.statusCode || 0;
+            if (code >= 300 && code < 400 && resp.headers.location && redirects > 0) {
+                resp.resume();
+                return httpsGetBuffer(new URL(resp.headers.location, url).toString(), redirects - 1, finish);
+            }
+            if (code !== 200) { resp.resume(); return finish(new Error('HTTP ' + code)); }
+            const chunks = []; let size = 0;
+            resp.on('data', (c) => {
+                size += c.length;
+                if (size > DELPROF2_MAX_BYTES) { req.destroy(); return finish(new Error('fichier trop gros')); }
+                chunks.push(c);
+            });
+            resp.on('end', () => finish(null, Buffer.concat(chunks)));
+            resp.on('error', (e) => finish(e));
+        });
+    } catch (e) { return finish(e); }
+    req.on('timeout', () => { req.destroy(); finish(new Error('délai dépassé')); });
+    req.on('error', (e) => finish(e));
+}
+
+function delprof2Info() {
+    const file = delprof2Path();
+    if (!fs.existsSync(file)) return null;
+    const data = fs.readFileSync(file);
+    const sha256 = crypto.createHash('sha256').update(data).digest('hex');
+    return { sha256: sha256, size: data.length, official: sha256 === DELPROF2_SHA256 };
+}
+
+// Rend DelProf2.exe disponible sur le serveur : fichier déjà présent dans
+// bin/ (déposé à la main ou téléchargé avant), sinon téléchargement officiel.
+function ensureDelprof2(cb) {
+    let info = null;
+    try { info = delprof2Info(); } catch (e) { return cb(new Error('lecture de ' + delprof2Path() + ' : ' + e.message)); }
+    if (info) { delprof2State.info = info; return cb(null, info); }
+    if (delprof2State.waiting) return delprof2State.waiting.push(cb);
+    delprof2State.waiting = [cb];
+    const finish = (err, result) => {
+        const waiting = delprof2State.waiting || [];
+        delprof2State.waiting = null;
+        if (err) {
+            delprof2State.lastError = err.message;
+            delprof2State.lastErrorAt = Date.now();
+            console.log('maintctl: DelProf2 indisponible : ' + err.message);
+        } else {
+            delprof2State.lastError = '';
+            delprof2State.info = result;
+        }
+        waiting.forEach((fn) => { try { fn(err, result); } catch (_) {} });
+    };
+    httpsGetBuffer(DELPROF2_URL, 5, (err, zip) => {
+        if (err) return finish(new Error('téléchargement depuis helgeklein.com impossible (' + err.message + ')'));
+        let exe;
+        try { exe = extractZipEntry(zip, 'DelProf2.exe'); }
+        catch (e) { return finish(new Error('archive DelProf2 : ' + e.message)); }
+        const sha256 = crypto.createHash('sha256').update(exe).digest('hex');
+        if (sha256 !== DELPROF2_SHA256) return finish(new Error('empreinte SHA-256 inattendue (' + sha256 + '), fichier refusé'));
+        try {
+            const file = delprof2Path();
+            if (!fs.existsSync(path.dirname(file))) fs.mkdirSync(path.dirname(file), { recursive: true });
+            fs.writeFileSync(file + '.tmp', exe);
+            fs.renameSync(file + '.tmp', file);
+            console.log('maintctl: DelProf2 ' + DELPROF2_VERSION + ' téléchargé et vérifié (' + file + ')');
+        } catch (e) { return finish(new Error('écriture de ' + delprof2Path() + ' : ' + e.message)); }
+        finish(null, { sha256: sha256, size: exe.length, official: true });
+    });
+}
+
 function markStaleRuns() {
     const now = Date.now();
     let changed = false;
@@ -1300,7 +1416,7 @@ module.exports.maintctl = function (parent) {
                 return;
             }
 
-            if (command.pluginaction !== 'cleanProgress' && command.pluginaction !== 'cleanComplete') return;
+            if (command.pluginaction !== 'cleanProgress' && command.pluginaction !== 'cleanComplete' && command.pluginaction !== 'cleanHeartbeat') return;
             const did = command.dispatchId;
             if (!did) return;
             const entry = pendingDispatches[did];
@@ -1308,8 +1424,13 @@ module.exports.maintctl = function (parent) {
             const run = runs[entry.runId];
             if (!run) return;
             const r = run.results[entry.nodeId] || (run.results[entry.nodeId] = { status: 'running', tasks: {}, totalBytes: 0, time: Date.now() });
+            if (command.pluginaction === 'cleanHeartbeat') {
+                // Tâche longue toujours en cours : évite le passage en « abandonné ».
+                if (r.status === 'running') { r.time = Date.now(); r.current = command.task || r.current; }
+                return;
+            }
             if (command.pluginaction === 'cleanProgress') {
-                r.tasks[command.task] = { ok: !!command.ok, bytes: command.bytes || 0, note: command.note || '' };
+                r.tasks[command.task] = { ok: !!command.ok, bytes: command.bytes || 0, note: command.note || '', details: command.details || undefined };
                 if (command.bytes) r.totalBytes += command.bytes;
                 r.time = Date.now();
             } else {
@@ -1323,6 +1444,7 @@ module.exports.maintctl = function (parent) {
                             ok: !!v.ok,
                             bytes: v.bytes || cur.bytes || 0,
                             note: v.note || cur.note || '',
+                            details: v.details || cur.details,
                             logTail: v.logTail || cur.logTail,
                         };
                     });
@@ -1530,6 +1652,20 @@ module.exports.maintctl = function (parent) {
             return sendJson(res, 200, { ok: true, runs: Object.keys(runs).length });
         }
 
+        if (action === 'delprof2Status') {
+            let info = null, error = '';
+            try { info = delprof2Info(); } catch (e) { error = e.message; }
+            return sendJson(res, 200, {
+                ready: !!info,
+                official: !!(info && info.official),
+                version: info && info.official ? DELPROF2_VERSION : null,
+                downloading: !!delprof2State.waiting,
+                lastError: error || (info ? '' : delprof2State.lastError),
+                path: delprof2Path(),
+                source: DELPROF2_URL,
+            });
+        }
+
         if (action === 'multiLoginStatus') {
             const now = Date.now();
             Object.keys(multiLoginRequests).forEach((id) => {
@@ -1598,6 +1734,7 @@ module.exports.maintctl = function (parent) {
                 } else if (kind === 'clean') {
                     entry.tasks = r.tasks;
                     entry.profileDays = r.profileDays;
+                    entry.profileMode = r.profileMode || 'delete';
                     entry.totalBytes = res2.totalBytes;
                     entry.tasksResult = res2.tasks;
                 }
@@ -1711,10 +1848,24 @@ module.exports.maintctl = function (parent) {
             catch (e) { return sendJson(res, 400, { error: 'payload JSON invalide' }); }
             const nodes = Array.isArray(body.nodes) ? body.nodes.filter((n) => typeof n === 'string') : [];
             const tasks = Array.isArray(body.tasks) ? body.tasks.filter((t) => ['temp','browser','dism','profiles'].indexOf(t) >= 0) : [];
-            const profileDays = parseInt(body.profileDays, 10) || 90;
+            const profileDays = Math.min(3650, Math.max(1, parseInt(body.profileDays, 10) || 90));
+            const profileMode = body.profileMode === 'list' ? 'list' : 'delete';
             if (!nodes.length) return sendJson(res, 400, { error: 'aucun poste sélectionné' });
             if (!tasks.length) return sendJson(res, 400, { error: 'aucune tâche sélectionnée' });
+            if (tasks.indexOf('profiles') >= 0) {
+                if (!serverState.baseUrl) return sendJson(res, 500, { error: 'adresse du serveur pas encore connue — recharge la page' });
+                // Rien n'est lancé tant que DelProf2 n'est pas disponible sur
+                // le serveur : pas de nettoyage partiel surprise.
+                return ensureDelprof2((err, info) => {
+                    if (err) {
+                        return sendJson(res, 503, { error: 'DelProf2 indisponible : ' + err.message + '. Rien n’a été lancé. Vous pouvez déposer DelProf2.exe dans ' + delprof2Path() + ' ou décocher « Profils utilisateurs ».' });
+                    }
+                    dispatchClean(info);
+                });
+            }
+            return dispatchClean(null);
 
+            function dispatchClean(delprof2) {
             const wsagents = (obj.meshServer && obj.meshServer.webserver && obj.meshServer.webserver.wsagents) || {};
             const runId = crypto.randomBytes(8).toString('hex');
             const run = {
@@ -1724,6 +1875,7 @@ module.exports.maintctl = function (parent) {
                 user: (user && (user.name || user._id)) || 'unknown',
                 tasks: tasks,
                 profileDays: profileDays,
+                profileMode: profileMode,
                 nodes: nodes.map((id) => ({ id: id })),
                 results: {},
             };
@@ -1741,7 +1893,7 @@ module.exports.maintctl = function (parent) {
                 const did = crypto.randomBytes(16).toString('hex');
                 pendingDispatches[did] = { kind: 'clean', runId: runId, nodeId: nid, expires: Date.now() + RUN_TTL_MS };
                 let delprof2Url = '';
-                if (tasks.indexOf('profiles') >= 0 && serverState.baseUrl) {
+                if (delprof2) {
                     delprof2Url = serverState.baseUrl + '/maintctl-download/delprof2/' + newDownloadToken('delprof2');
                 }
                 try {
@@ -1750,7 +1902,9 @@ module.exports.maintctl = function (parent) {
                         dispatchId: did,
                         tasks: tasks,
                         profileDays: profileDays,
+                        profileMode: profileMode,
                         delprof2Url: delprof2Url,
+                        delprof2Sha256: delprof2 ? delprof2.sha256 : '',
                     }));
                     run.results[nid] = { status: 'running', tasks: {}, totalBytes: 0, time: Date.now() };
                     dispatched.push(nid);
@@ -1760,6 +1914,7 @@ module.exports.maintctl = function (parent) {
             });
             saveHistory(__dir);
             return sendJson(res, 200, { runId: runId, dispatched: dispatched.length, offline: offline.length });
+            }
         }
 
         if (action === 'runStatus') {

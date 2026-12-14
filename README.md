@@ -34,10 +34,20 @@ Le mode Examen est entièrement retiré : onglet, commandes HTTP et actions agen
 
 Si la mise à jour a déjà été faite et qu’un verrouillage subsiste, un administrateur Windows peut retirer les seules règles créées par l’ancien module : `MAINTCTL_EXAM_BLOCK_ALL`, `MAINTCTL_EXAM_ALLOW_LOOPBACK` et `MAINTCTL_EXAM_ALLOW_<numéro>`. Ne pas réinitialiser l’ensemble du pare-feu. Aucune suppression de règles à distance n’est exécutée automatiquement par la mise à jour.
 
+## Profils utilisateurs (DelProf2, 0.15.1)
+
+La tâche « Profils utilisateurs anciens » utilise [DelProf2](https://helgeklein.com/free-tools/delprof2-user-profile-deletion-tool/) de Helge Klein, gratuit pour un usage professionnel. Il n’est pas inclus dans le dépôt :
+
+1. au premier lancement, le serveur MeshCentral télécharge l’archive officielle 1.6.0, vérifie l’empreinte SHA-256 de `DelProf2.exe` et l’enregistre dans `bin/DelProf2.exe` du dossier du plugin ;
+2. chaque poste télécharge l’exécutable depuis le serveur MeshCentral (lien à usage unique, aucun accès Internet nécessaire sur le poste), vérifie l’empreinte et le lance en tâche de fond : `/u /i /ntuserini /d:<jours>` (et `/l` en simulation), avec les comptes protégés exclus par `/ed:` ;
+3. l’exécutable est effacé du poste après usage.
+
+Si le serveur n’a pas accès à Internet, déposer `DelProf2.exe` dans `bin/` du dossier du plugin : il est alors utilisé tel quel. La première fois, lancer une **simulation** sur un poste pour contrôler la liste des profils concernés avant toute suppression.
+
 ## Utilisation de l’interface
 
 - « Cocher la liste » sélectionne les résultats affichés par la recherche (nom, salle, système ou modèle) et le filtre en ligne. Les sélections précédentes hors filtre restent sélectionnées ; « Aucun » les efface toutes.
-- Le nettoyage nécessite au moins un poste et une tâche cochés. Les options ne changent pas les opérations Windows existantes.
+- Le nettoyage nécessite au moins un poste et une tâche cochés. Les résultats s’affichent sous les postes et les tâches, qui restent utilisables ; « Masquer » referme le tableau.
 - La recherche Santé filtre les cartes et la liste d’alertes. Les trois compteurs restent ceux du parc complet.
 - La recherche Connexions filtre les sessions, conflits et décisions reçus du serveur. Les historiques sont limités aux 500 entrées les plus récentes de chaque catégorie à l’écran.
 - Les actualisations de Santé et Connexions conservent les données précédentes en cas d’erreur et évitent de remplacer un contenu identique.

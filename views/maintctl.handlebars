@@ -319,6 +319,28 @@
   .modal { min-width:0; width:min(720px,calc(100vw - 32px)); border-radius:10px; padding:20px; }
   #panel-registry #regAgents { background:#f9fbfd; }
   #panel-registry #regToolbar { background:#f9fbfd; }
+  /* Nettoyage : la liste des postes et les tâches gardent une hauteur
+     utile quand les résultats s'affichent ; l'onglet défile au besoin. */
+  #panel-clean .results { max-height:none; overflow:visible; }
+  #panel-clean .resultsHead { display:flex; align-items:center; gap:8px; padding:8px 12px; border-bottom:1px solid var(--line); background:#f9fbfd; border-radius:9px 9px 0 0; }
+  #panel-clean .resultsHead .spacer { flex:1; }
+  #panel-clean .resultsHead button { min-height:28px; font-size:11px; padding:3px 9px; }
+  #panel-clean .resultsScroll { max-height:280px; overflow:auto; }
+  @media(min-width:651px) {
+    #panel-clean.active { overflow-y:auto; }
+    #panel-clean .cols { flex:1 0 400px; min-height:400px; }
+  }
+  .profileOpts { display:grid; gap:7px; padding:10px 0 14px 24px; border-bottom:1px solid #edf1f6; font-size:12px; }
+  .profileOpts.disabled { opacity:.55; }
+  .profileOpts label { display:flex; gap:6px; align-items:center; cursor:pointer; }
+  .profileOpts #profileDays { width:70px; min-height:28px; padding:3px 6px; }
+  .profileOpts .desc { color:var(--muted); font-size:11px; }
+  #delprof2Status.warn { color:#9b4a12; }
+  button.resCell { border:0; min-height:0; font-weight:500; cursor:pointer; }
+  button.resCell:hover { filter:brightness(.96); }
+  .profDetails h4 { margin:12px 0 4px; font-size:12px; }
+  .profDetails ul { margin:0; padding-left:18px; columns:2; font-size:12px; }
+  .profDetails pre { max-height:220px; overflow:auto; background:#f6f8fb; padding:8px; font-size:11px; white-space:pre-wrap; }
   @media(max-width:900px) { .col.tasks { flex-basis:285px; } .tabs { gap:2px; } .tab { padding:8px 10px; } .col h3 { flex-wrap:wrap; } }
   @media(max-width:650px) {
     body { padding:10px; height:auto; min-height:100vh; }
@@ -399,18 +421,23 @@
         </label>
         <label><input type="checkbox" class="taskCheck" value="profiles" id="profilesCheck">
           <div>Profils utilisateurs anciens
-            <div class="desc">
-              Inactifs depuis
-              <input id="profileDays" type="number" value="90" min="7" max="3650" style="width:55px; font-size:11px; padding:1px 4px" onclick="event.stopPropagation()"> jours.
-              Protégés : Administrator, Administrateur, admin, maintenance, comptes système.
-            </div>
+            <div class="desc">Avec DelProf2 (Helge Klein), téléchargé et lancé automatiquement sur chaque poste.</div>
           </div>
         </label>
+        <div class="profileOpts" id="profileOpts">
+          <div>Inactifs depuis plus de
+            <input id="profileDays" type="number" value="90" min="7" max="3650"> jours</div>
+          <label><input type="checkbox" id="profileSimulate"> Simulation : lister sans supprimer</label>
+          <div class="desc">Protégés : Administrator, Administrateur, admin, maintenance, comptes système et sessions ouvertes.</div>
+          <div class="desc" id="delprof2Status"></div>
+        </div>
       </div>
     </div>
   </div>
 
   <div id="results" class="results">
+    <div class="resultsHead"><b>Résultats du nettoyage</b><span id="resultsSummary" class="pill"></span><span class="spacer"></span><button id="resultsHideBtn" type="button">Masquer</button></div>
+    <div class="resultsScroll">
     <table>
       <thead><tr>
         <th>Poste</th><th>Statut</th>
@@ -419,6 +446,7 @@
       </tr></thead>
       <tbody id="resultsBody"></tbody>
     </table>
+    </div>
   </div>
 </div>
 
@@ -698,6 +726,8 @@ var BASE = '/pluginadmin.ashx?pin=maintctl';
 var agents = [];
 var selected = {};
 var currentRunId = null;
+var lastCleanRun = null;
+var scrollToResultsPending = false;
 var pollTimer = null;
 var allDevices = [];
 var devCollapsed = {};  // class -> bool (true = collapsed)
@@ -972,7 +1002,7 @@ function showCleanHistory(nodeId) {
       else statusBadge = escapeHtml(h.status || '?');
       var tasks = (h.tasks || []).join(', ');
       if (h.tasks && h.tasks.indexOf('profiles') >= 0 && h.profileDays) {
-        tasks = tasks.replace('profiles', 'profiles >' + h.profileDays + 'j');
+        tasks = tasks.replace('profiles', 'profiles >' + h.profileDays + 'j' + (h.profileMode === 'list' ? ' (simulation)' : ''));
       }
       var bytes = (typeof h.totalBytes === 'number') ? fmtBytes(h.totalBytes) : '—';
       return '<tr>'
@@ -1011,27 +1041,34 @@ function runClean() {
   var tasks = selectedTasks();
   if (!nodes.length || !tasks.length) return;
   var profileDays = parseInt(document.getElementById('profileDays').value, 10) || 90;
+  var profileMode = document.getElementById('profileSimulate').checked ? 'list' : 'delete';
   var lines = ['Lancer sur ' + nodes.length + ' poste(s) :'];
   tasks.forEach(function (t) {
     if (t === 'temp') lines.push('  • Fichiers temporaires');
     else if (t === 'browser') lines.push('  • Caches navigateurs');
     else if (t === 'dism') lines.push('  • DISM / Windows.old (10-30 min)');
-    else if (t === 'profiles') lines.push('  • Profils utilisateurs inactifs depuis plus de ' + profileDays + ' jours → SUPPRESSION');
+    else if (t === 'profiles') lines.push('  • Profils utilisateurs inactifs depuis plus de ' + profileDays + ' jours (DelProf2) → '
+      + (profileMode === 'list' ? 'SIMULATION, rien n’est supprimé' : 'SUPPRESSION'));
     else lines.push('  • ' + t);
   });
-  if (tasks.indexOf('profiles') >= 0) {
+  if (tasks.indexOf('profiles') >= 0 && profileMode === 'delete') {
     lines.push('');
     lines.push('⚠ La suppression de profils est irréversible.');
   }
   if (!window.confirm(lines.join('\n'))) return;
-  var payload = JSON.stringify({ nodes: nodes, tasks: tasks, profileDays: profileDays });
+  var payload = JSON.stringify({ nodes: nodes, tasks: tasks, profileDays: profileDays, profileMode: profileMode });
+  var runBtn = document.getElementById('runBtn');
+  if (tasks.indexOf('profiles') >= 0) { runBtn.disabled = true; runBtn.textContent = 'Préparation de DelProf2…'; }
   getJson(BASE + '&action=run&payload=' + encodeURIComponent(payload)).then(function (r) {
+    runBtn.textContent = 'Lancer le nettoyage'; updateSelCount();
+    if (tasks.indexOf('profiles') >= 0) loadDelprof2Status();
     if (r.error) { alert('Erreur: ' + r.error); return; }
     currentRunId = r.runId;
     try { localStorage.setItem('maintctl_currentRunId', r.runId); } catch (_) {}
-    document.getElementById('results').style.display = 'block';
+    showCleanResults(false);
+    scrollToResultsPending = true;
     pollRun();
-  }).catch(function (e) { alert('Erreur: ' + e.message); });
+  }).catch(function (e) { runBtn.textContent = 'Lancer le nettoyage'; updateSelCount(); alert('Erreur: ' + e.message); });
 }
 
 function pollRun() {
@@ -1061,30 +1098,104 @@ function pollRun() {
   });
 }
 
+// Affiche le bloc des résultats sous les postes et les tâches, qui restent
+// utilisables : l'onglet défile jusqu'aux résultats au lancement.
+function showCleanResults(scroll) {
+  var box = document.getElementById('results');
+  box.style.display = 'block';
+  if (!scroll) return;
+  var panel = document.getElementById('panel-clean');
+  if (panel && panel.scrollHeight > panel.clientHeight) panel.scrollTop = panel.scrollHeight;
+}
+
 function restoreCleanRun() {
   try {
     var stored = localStorage.getItem('maintctl_currentRunId');
     if (!stored) return;
     currentRunId = stored;
-    document.getElementById('results').style.display = 'block';
+    showCleanResults(false);
     pollRun();
   } catch (_) {}
 }
 
+// État de DelProf2 sur le serveur (affiché sous la tâche « Profils »).
+function loadDelprof2Status() {
+  var box = document.getElementById('delprof2Status');
+  return getJson(BASE + '&action=delprof2Status').then(function (r) {
+    var warn = false, text;
+    if (r.ready && r.official) text = 'DelProf2 ' + r.version + ' prêt sur le serveur.';
+    else if (r.ready) text = 'DelProf2 présent sur le serveur (fichier déposé manuellement).';
+    else if (r.downloading) text = 'Téléchargement de DelProf2 en cours sur le serveur…';
+    else if (r.lastError) { warn = true; text = '⚠ ' + r.lastError + '. Déposez DelProf2.exe dans ' + r.path + '.'; }
+    else text = 'DelProf2 sera téléchargé depuis le site officiel au premier lancement.';
+    box.textContent = text;
+    box.classList.toggle('warn', warn);
+  }).catch(function () {});
+}
+
+function updateProfileOpts() {
+  document.getElementById('profileOpts').classList.toggle('disabled', !document.getElementById('profilesCheck').checked);
+}
+
+function profileDetailsHtml(t) {
+  var d = t.details || {};
+  function list(title, items) {
+    if (!items || !items.length) return '';
+    return '<h4>' + escapeHtml(title) + ' (' + items.length + ')</h4><ul>'
+      + items.map(function (x) { return '<li>' + escapeHtml(x) + '</li>'; }).join('') + '</ul>';
+  }
+  var ig = d.ignored || {};
+  var html = '<div class="profDetails">'
+    + '<div>' + (d.mode === 'list' ? 'Simulation : rien n’a été supprimé.' : 'Suppression effectuée.')
+    + (d.days ? ' Seuil : inactifs depuis plus de ' + d.days + ' jours.' : '') + '</div>'
+    + '<div style="margin-top:4px">' + escapeHtml(t.note || '') + (t.bytes ? ' · ' + fmtBytes(t.bytes) + ' libérés' : '') + '</div>';
+  html += list(d.mode === 'list' ? 'Profils qui seraient supprimés' : 'Profils supprimés', d.mode === 'list' ? d.candidates : d.deleted);
+  html += list('Erreurs', d.errors);
+  var kept = [];
+  if (ig.recent) kept.push(ig.recent + ' utilisé(s) récemment');
+  if (ig.inUse) kept.push(ig.inUse + ' session(s) ouverte(s)');
+  if (ig.excluded) kept.push(ig.excluded + ' protégé(s)');
+  if (ig.special) kept.push(ig.special + ' compte(s) système');
+  if (ig.other) kept.push(ig.other + ' autre(s)');
+  if (kept.length) html += '<h4>Conservés</h4><div>' + escapeHtml(kept.join(' · ')) + '</div>';
+  if (t.logTail) html += '<details style="margin-top:12px"><summary>Journal DelProf2</summary><pre>' + escapeHtml(t.logTail) + '</pre></details>';
+  return html + '</div>';
+}
+
+function showProfileDetails(nodeId) {
+  var run = lastCleanRun;
+  var r = run && run.results && run.results[nodeId];
+  var t = r && r.tasks && r.tasks.profiles;
+  if (!t) return;
+  var agent = agents.filter(function (a) { return a.id === nodeId; })[0];
+  document.getElementById('cleanHistTitle').textContent = 'Profils utilisateurs — ' + ((agent && agent.name) || nodeId.slice(0, 12));
+  document.getElementById('cleanHistBody').innerHTML = profileDetailsHtml(t);
+  document.getElementById('cleanHistModal').style.display = 'flex';
+}
+
 function renderResults(run) {
+  lastCleanRun = run;
   var tbody = document.getElementById('resultsBody');
   var rows = '';
+  var finished = 0, total = 0;
   var byId = {};
   agents.forEach(function (a) { byId[a.id] = a; });
   Object.keys(run.results).forEach(function (nid) {
     var r = run.results[nid];
     var name = (byId[nid] && byId[nid].name) || nid.slice(0, 12);
     var tasks = r.tasks || {};
+    total++;
+    if (r.status !== 'running') finished++;
     function cell(k) {
       var t = tasks[k];
       if (!t && r.status === 'running') return '<span class="resCell run">…</span>';
       if (!t) return '<span class="resCell off">—</span>';
       var cls = t.ok ? 'ok' : 'ko';
+      if (k === 'profiles' && (t.details || t.note)) {
+        var label = t.note || fmtBytes(t.bytes);
+        if (t.bytes && t.ok) label += ' · ' + fmtBytes(t.bytes);
+        return '<button type="button" class="resCell ' + cls + ' profDetailBtn" data-id="' + escapeHtml(nid) + '" title="Voir le détail des profils">' + escapeHtml(label) + '</button>';
+      }
       return '<span class="resCell ' + cls + '">' + fmtBytes(t.bytes) + '</span>';
     }
     var statusCell;
@@ -1099,6 +1210,9 @@ function renderResults(run) {
       + '<td><b>' + fmtBytes(r.totalBytes) + '</b></td></tr>';
   });
   stableHtml(tbody, rows);
+  document.getElementById('resultsSummary').textContent = finished + ' / ' + total + ' poste(s) terminé(s)';
+  // Premier affichage après un lancement : on descend jusqu'aux résultats.
+  if (scrollToResultsPending) { scrollToResultsPending = false; showCleanResults(true); }
 }
 
 // ---- PÉRIPHÉRIQUES ----
@@ -1409,6 +1523,14 @@ document.getElementById('devActRemove').addEventListener('click', function () { 
 
 document.getElementById('refreshBtn').addEventListener('click', refreshAgents);
 document.getElementById('runBtn').addEventListener('click', runClean);
+document.getElementById('profilesCheck').addEventListener('change', updateProfileOpts);
+document.getElementById('resultsHideBtn').addEventListener('click', function () { document.getElementById('results').style.display = 'none'; });
+document.getElementById('resultsBody').addEventListener('click', function (e) {
+  var btn = e.target && e.target.closest ? e.target.closest('.profDetailBtn') : null;
+  if (btn) showProfileDetails(btn.getAttribute('data-id'));
+});
+updateProfileOpts();
+loadDelprof2Status();
 Array.prototype.forEach.call(document.querySelectorAll('.taskCheck'), function (input) { input.addEventListener('change', updateSelCount); });
 document.getElementById('selectAllBtn').addEventListener('click', function () {
   filteredWindowsAgents(document.getElementById('onlineOnly').checked, document.getElementById('searchAgents').value).forEach(function (a) { selected[a.id] = true; });

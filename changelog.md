@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.15.1
+
+- Nettoyage : quand de nombreux postes étaient lancés, le tableau des résultats écrasait la liste des postes et les tâches de nettoyage, qui devenaient invisibles. Elles gardent désormais une hauteur utile ; l’onglet défile jusqu’aux résultats au lancement, et un bouton « Masquer » referme le tableau.
+- Profils utilisateurs : suppression avec DelProf2 (Helge Klein). Le serveur télécharge la version officielle 1.6.0 au premier besoin, vérifie son empreinte SHA-256 et la conserve dans `bin/` ; chaque poste la récupère depuis le serveur MeshCentral par un lien à usage unique, vérifie l’empreinte, la lance avec le nombre de jours choisi puis l’efface.
+- L’âge d’un profil est calculé sur `NTUSER.INI` (option `/ntuserini`), écrit à la fermeture de session, et non sur `NTUSER.DAT`, que Windows et l’antivirus modifient sans ouverture de session.
+- Nouveau mode « Simulation : lister sans supprimer » ; le détail par poste (profils supprimés ou qui le seraient, erreurs, profils conservés et journal DelProf2) s’ouvre depuis la colonne Profils.
+- Si DelProf2 ne peut pas être obtenu, rien n’est lancé et le message indique où déposer `DelProf2.exe`.
+- Les tâches longues (DISM, profils) envoient un signe de vie toutes les minutes et ne sont plus marquées « abandonnées » au bout de 10 minutes.
+
 ## 0.15.0
 
 - Suppression complète du mode Examen dans l’interface, les routes serveur et le module agent. Les anciennes commandes HTTP renvoient une erreur 404 ; les verrouillages déjà présents dans Windows doivent être levés avant mise à jour (voir README).

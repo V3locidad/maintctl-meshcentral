@@ -2,7 +2,7 @@
  * maintctl — agent-side maintenance & dépannage.
  *
  * Actions reçues du serveur :
- *   - 'clean'   : nettoyage temp/browser/dism/profiles (DelProf2)
+ *   - 'clean'   : nettoyage temp/browser/dism/profiles (DelProf2 fourni par le serveur)
  *   - 'devList' : énumère les périphériques via Get-PnpDevice
  *
  * Note Duktape : child.exitCode jamais mis à jour → on attache un handler
@@ -63,7 +63,7 @@ function cleanupMaintctlTempArtifacts(force) {
         // Correspond uniquement aux artefacts temporaires propres au plugin.
         // maintctl-agent.log et maintctl-logon-watch.ps1 sont volontairement
         // exclus : le premier est rotatif, le second alimente le watcher actif.
-        var match = name.match(/^maintctl_(?:guard_|delprof_|dd_|evt_|dev_|reg_|drv_)?(\d{12,})(?:_\d+)?\.(?:ps1|txt|json|zip)$/i);
+        var match = name.match(/^maintctl_(?:guard_|delprof_|dd_|evt_|dev_|reg_|drv_)?(\d{12,})(?:_\d+)?\.(?:ps1|txt|json|zip|exe)$/i);
         var fixed = /^maintctl_delprof_(?:out|err)\.txt$/i.test(name);
         if (!match && !fixed) continue;
 
@@ -243,10 +243,8 @@ function buildPsDevList(outPath) {
         + '} catch { Write-Host ("ERR: " + $_.Exception.Message); exit 1 }';
 }
 
-// Liste des comptes à PRÉSERVER, passée à DelProf2 via /ed:<name>.
-// Pas d'espace (execFile ne quote pas) → "Default*" wildcard + skip des
-// vrais comptes système. Win >= Vista n'a plus de profil "All Users"
-// ni "Default User".
+// Liste des comptes à PRÉSERVER, passée à DelProf2 via /ed:<name>
+// (motifs de nom de dossier, * autorisé). Pas d'espace dans les motifs.
 var PROFILE_SKIP = [
     'Administrator', 'Administrateur', 'admin',
     'Default*', 'Public',
@@ -256,12 +254,72 @@ var PROFILE_SKIP = [
     'maintenance'
 ];
 
-function buildDelprof2Args(days) {
-    var args = ['/u', '/i', '/d:' + (parseInt(days, 10) || 90)];
+// Arguments DelProf2 (doc officielle Helge Klein) :
+//   /u  sans confirmation          /i  continuer malgré les erreurs
+//   /d:N  profils non utilisés depuis plus de N jours
+//   /ntuserini  âge calculé sur NTUSER.INI (écrit à la fermeture de session)
+//       et non sur NTUSER.DAT, que Windows et l'antivirus touchent sans
+//       ouverture de session : sans cette option les vieux profils
+//       paraissent récents et rien n'est supprimé.
+//   /l  simulation : liste les profils concernés sans rien supprimer
+//   /ed:motif  dossier de profil à préserver
+function buildDelprof2Args(days, listOnly) {
+    var args = ['/u', '/i', '/ntuserini', '/d:' + (parseInt(days, 10) || 90)];
+    if (listOnly) args.push('/l');
     for (var i = 0; i < PROFILE_SKIP.length; i++) {
         args.push('/ed:' + PROFILE_SKIP[i]);
     }
     return args;
+}
+
+// Lit la sortie console de DelProf2 1.6.0 (messages relevés dans l'exe :
+// « Ignoring profile '…' (reason: …) », « The following user profiles match
+// the deletion criteria: », « Deleting profile '…' » puis « ... done. »).
+function parseDelprof2Output(log) {
+    var lines = String(log || '').split(/\r?\n/);
+    var out = { candidates: [], deleted: [], errors: [], ignored: { inUse: 0, recent: 0, excluded: 0, special: 0, other: 0 } };
+    var inList = false, pending = null;
+    function leaf(p) {
+        p = String(p || '').replace(/[\\\/]+$/, '');
+        var i = p.lastIndexOf('\\');
+        return i >= 0 ? p.slice(i + 1) : p;
+    }
+    for (var i = 0; i < lines.length; i++) {
+        var t = String(lines[i] || '').replace(/^\s+|\s+$/g, '');
+        if (!t) continue;
+        var m = t.match(/^Ignoring profile '(.*)' \(reason: (.*)\)$/);
+        if (m) {
+            inList = false;
+            var reason = m[2];
+            if (/in use/i.test(reason)) out.ignored.inUse++;
+            else if (/not old enough/i.test(reason)) out.ignored.recent++;
+            else if (/exclusion|inclusion/i.test(reason)) out.ignored.excluded++;
+            else if (/special/i.test(reason)) out.ignored.special++;
+            else out.ignored.other++;
+            continue;
+        }
+        if (/^The following user profiles match the deletion criteria/i.test(t)) { inList = true; continue; }
+        m = t.match(/^Deleting profile '(.*)'/);
+        if (m) {
+            inList = false;
+            if (pending) out.errors.push(leaf(pending) + ' : suppression non confirmée');
+            pending = m[1];
+            continue;
+        }
+        if (/^\.\.\. done\.?$/i.test(t)) {
+            if (pending) { out.deleted.push(leaf(pending)); pending = null; }
+            continue;
+        }
+        if (/Error|Access denied|failed/i.test(t) && !/^MAINTCTL_/.test(t)) {
+            // Erreur pendant une suppression : rattachée au profil concerné.
+            if (pending) { out.errors.push(leaf(pending) + ' : ' + t.slice(0, 300)); pending = null; }
+            else out.errors.push(t.slice(0, 300));
+            continue;
+        }
+        if (inList && /^(\\\\|[A-Za-z]:\\)/.test(t)) out.candidates.push(leaf(t));
+    }
+    if (pending) out.errors.push(leaf(pending) + ' : suppression non confirmée');
+    return out;
 }
 
 // Download via PowerShell HttpWebRequest (.NET bas niveau).
@@ -345,59 +403,58 @@ function downloadFile(url, dest, cb) {
 // Start-Process -Wait -WindowStyle Hidden -PassThru. Le lancement direct
 // par cp.execFile faisait que l'event 'exit' ne se déclenchait jamais
 // dans Duktape (DelProf2 ne ferme pas stdio proprement même avec /u).
-// On lit l'exit code via -PassThru, et le delta de place libre sur C:.
-function runDelprof2(exePath, days, timeoutMs, onDone) {
-    dbg('runDelprof2 start exe=' + exePath + ' days=' + days);
+// Avant de le lancer, l'empreinte SHA-256 du fichier reçu est comparée à
+// celle annoncée par le serveur. On lit l'exit code via -PassThru, et le
+// delta de place libre sur C:.
+function runDelprof2(exePath, args, expectedSha256, timeoutMs, onDone) {
+    dbg('runDelprof2 start exe=' + exePath + ' args=' + args.join(' '));
     var fs = require('fs');
     var cp = require('child_process');
     var psExe = (process.env.SystemRoot || 'C:\\Windows') + '\\System32\\WindowsPowerShell\\v1.0\\powershell.exe';
-
-    // Args DelProf2 : /u = unattended (pas de prompts), /i = ignore errors,
-    // /d:N = profils inactifs >N jours, /ed:nom = exclure (préserver).
-    // PAS /q : on veut l'output pour debug. /q = quiet + unattended ; /u
-    // = unattended sans cacher l'output.
-    var args = ['/u', '/i', '/d:' + (parseInt(days, 10) || 90)];
-    PROFILE_SKIP.forEach(function (n) { args.push('/ed:' + n); });
-
     var tmpRoot = (process.env.TEMP || process.env.TMP || 'C:\\Windows\\Temp');
-    var ps1 = tmpRoot + '\\maintctl_delprof_' + Date.now() + '.ps1';
+    var stamp = Date.now();
+    var ps1 = tmpRoot + '\\maintctl_delprof_' + stamp + '.ps1';
     var outTxt = tmpRoot + '\\maintctl_delprof_out.txt';
     var errTxt = tmpRoot + '\\maintctl_delprof_err.txt';
-    var psArgsLit2 = args.map(function (a) { return "'" + a.replace(/'/g, "''") + "'"; }).join(',');
+    function q(v) { return "'" + String(v).replace(/'/g, "''") + "'"; }
+    var psArgs = args.map(q).join(',');
+    var sha = String(expectedSha256 || '').replace(/[^0-9a-fA-F]/g, '');
     var script = ''
         + '$ErrorActionPreference = "Stop";'
         + 'try {'
+        + (sha ? '  $h = (Get-FileHash -Algorithm SHA256 -LiteralPath ' + q(exePath) + ').Hash;'
+               + '  if ($h -ne ' + q(sha) + ') { Write-Host ("MAINTCTL_ERR:empreinte de DelProf2 inattendue (" + $h + ")"); exit 1 };' : '')
         + '  $before = (Get-PSDrive C).Free;'
-        + '  $p = Start-Process -FilePath \'' + exePath.replace(/'/g, "''") + '\''
-        + '    -ArgumentList @(' + psArgsLit2 + ')'
+        + '  $p = Start-Process -FilePath ' + q(exePath)
+        + '    -ArgumentList @(' + psArgs + ')'
         + '    -Wait -WindowStyle Hidden -PassThru'
-        + '    -RedirectStandardOutput \'' + outTxt.replace(/'/g, "''") + '\''
-        + '    -RedirectStandardError \'' + errTxt.replace(/'/g, "''") + '\';'
+        + '    -RedirectStandardOutput ' + q(outTxt)
+        + '    -RedirectStandardError ' + q(errTxt) + ';'
         + '  $after = (Get-PSDrive C).Free;'
-        + '  $freed = [int64]($after - $before); if ($freed -lt 0) { $freed = 0 }'
-        + '  $stdout = if (Test-Path \'' + outTxt.replace(/'/g, "''") + '\') { Get-Content \'' + outTxt.replace(/'/g, "''") + '\' -Raw } else { "" }'
-        + '  $stderr = if (Test-Path \'' + errTxt.replace(/'/g, "''") + '\') { Get-Content \'' + errTxt.replace(/'/g, "''") + '\' -Raw } else { "" }'
+        + '  $freed = [int64]($after - $before); if ($freed -lt 0) { $freed = 0 };'
+        + '  $stdout = if (Test-Path ' + q(outTxt) + ') { Get-Content ' + q(outTxt) + ' -Raw } else { "" };'
+        + '  $stderr = if (Test-Path ' + q(errTxt) + ') { Get-Content ' + q(errTxt) + ' -Raw } else { "" };'
         + '  Write-Host ("MAINTCTL_EXIT:" + [int]$p.ExitCode);'
         + '  Write-Host ("MAINTCTL_FREED:" + $freed);'
         + '  Write-Host "----- DelProf2 stdout -----";'
-        + '  if ($stdout) { Write-Host $stdout }'
-        + '  if ($stderr) { Write-Host "----- DelProf2 stderr -----"; Write-Host $stderr }'
-        + '  Remove-Item \'' + outTxt.replace(/'/g, "''") + '\' -ErrorAction SilentlyContinue;'
-        + '  Remove-Item \'' + errTxt.replace(/'/g, "''") + '\' -ErrorAction SilentlyContinue;'
+        + '  if ($stdout) { Write-Host $stdout };'
+        + '  if ($stderr) { Write-Host "----- DelProf2 stderr -----"; Write-Host $stderr };'
+        + '  Remove-Item ' + q(outTxt) + ' -ErrorAction SilentlyContinue;'
+        + '  Remove-Item ' + q(errTxt) + ' -ErrorAction SilentlyContinue;'
         + '} catch {'
         + '  Write-Host ("MAINTCTL_ERR:" + $_.Exception.Message);'
         + '  exit 1;'
         + '}';
 
     try { fs.writeFileSync(ps1, script); }
-    catch (e) { return onDone(false, 0, 0, 'write ps1: ' + e); }
+    catch (e) { return onDone(-1, 0, 'MAINTCTL_ERR:écriture du script : ' + e); }
 
     var child;
     try {
         child = cp.execFile(psExe, ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-NonInteractive', '-File', ps1]);
     } catch (e) {
         try { fs.unlinkSync(ps1); } catch (_) {}
-        return onDone(false, 0, 0, 'spawn ps: ' + e);
+        return onDone(-1, 0, 'MAINTCTL_ERR:lancement de PowerShell : ' + e);
     }
 
     var log = '';
@@ -413,18 +470,16 @@ function runDelprof2(exePath, days, timeoutMs, onDone) {
         var freedMatch = log.match(/MAINTCTL_FREED:(\d+)/);
         var exitCode = exitMatch ? parseInt(exitMatch[1], 10) : -1;
         var freed = freedMatch ? parseInt(freedMatch[1], 10) : 0;
-        var ok = (exitCode === 0);
-        var removed = (log.match(/Deleted profile:/gi) || []).length;
-        dbg('runDelprof2 finish ok=' + ok + ' exitCode=' + exitCode + ' freed=' + freed + ' removed=' + removed + ' logLen=' + log.length);
+        dbg('runDelprof2 finish exitCode=' + exitCode + ' freed=' + freed + ' logLen=' + log.length);
         dbg('runDelprof2 FULL LOG:\r\n' + log);
-        onDone(ok, freed, removed, log);
+        onDone(exitCode, freed, log);
     }
     child.on('exit', function () { dbg('runDelprof2 child exited'); finish(); });
     setTimeout(function () {
         if (done) return;
         dbg('runDelprof2 TIMEOUT after ' + Math.round(timeoutMs / 1000) + 's');
         try { child.kill(); } catch (_) {}
-        log += '\nMAINTCTL_ERR: timeout après ' + Math.round(timeoutMs / 1000) + 's';
+        log += '\nMAINTCTL_ERR:délai dépassé après ' + Math.round(timeoutMs / 60000) + ' min';
         finish();
     }, timeoutMs);
 }
@@ -1025,100 +1080,39 @@ function doDuplicateSessionLogoff(args) {
     }, args.immediate ? 100 : 500);
 }
 
-// Nettoyage natif PowerShell via Win32_UserProfile (LastUseTime fiable),
-// sans dépendance à DelProf2. DelProf2 utilisait un timestamp interne
-// foireux (LocalProfileUnloadTime du registre) qui se met à jour à chaque
-// chargement de hive même sans logon, → faisait apparaître les profils
-// comme "récents" alors que LastUseTime disait 2022.
-function buildPsProfileClean(days, excludeList) {
-    var exclLit = excludeList.map(function (n) {
-        return "'" + n.replace(/'/g, "''") + "'";
-    }).join(',');
-    return ''
-        + '$ErrorActionPreference = "SilentlyContinue";'
-        + 'try {'
-        + '  $cutoff = (Get-Date).AddDays(-' + (parseInt(days, 10) || 90) + ');'
-        + '  $excl = @(' + exclLit + ');'
-        + '  $before = (Get-PSDrive C).Free;'
-        + '  $deleted = 0; $errors = 0;'
-        + '  $profiles = Get-CimInstance -ClassName Win32_UserProfile -ErrorAction Stop;'
-        + '  foreach ($p in $profiles) {'
-        + '    if ($p.Special) { continue }'
-        + '    if ($p.Loaded)  { Write-Host ("SKIP loaded: " + $p.LocalPath); continue }'
-        + '    if (-not $p.LocalPath) { continue }'
-        + '    if (-not (Test-Path $p.LocalPath)) { continue }'
-        + '    $name = Split-Path -Leaf $p.LocalPath;'
-        + '    $match = $false;'
-        + '    foreach ($e in $excl) {'
-        + '      if ($e -like $name) { $match = $true; break }'
-        + '      if ($name -eq $e)   { $match = $true; break }'
-        + '    }'
-        + '    if ($match) { Write-Host ("SKIP excluded: " + $p.LocalPath); continue }'
-        // Vraie "dernière activité" : max des LastWriteTime du dossier
-        // profil + sous-dossiers utilisateur (Documents/Desktop/etc.).
-        // Tested : Win32_UserProfile.LastUseTime ET NTUSER.DAT sont touchés
-        // par Windows au boot (eleve.elib avait LastUse + NTUSER.DAT à
-        // 15:01:45 sur un poste sans logon depuis 2022). Les dossiers eux
-        // ne sont pas touchés au boot — c'est ce que montre l'Explorateur.
-        + '    $candidates = @($p.LocalPath, '
-        + '      (Join-Path $p.LocalPath "Documents"),'
-        + '      (Join-Path $p.LocalPath "Desktop"),'
-        + '      (Join-Path $p.LocalPath "Downloads"),'
-        + '      (Join-Path $p.LocalPath "Pictures"),'
-        + '      (Join-Path $p.LocalPath "AppData\\Roaming"));'
-        + '    $dates = @();'
-        + '    foreach ($c in $candidates) {'
-        + '      if (Test-Path $c) {'
-        + '        try { $dates += (Get-Item $c -Force).LastWriteTime } catch {}'
-        + '      }'
-        + '    }'
-        + '    if ($dates.Count -gt 0) {'
-        + '      $activity = ($dates | Measure-Object -Maximum).Maximum;'
-        + '    } else {'
-        + '      $activity = $p.LastUseTime;'
-        + '    }'
-        + '    if (-not $activity -or $activity -gt $cutoff) {'
-        + '      Write-Host ("SKIP recent: " + $p.LocalPath + " (activity: " + $activity + ")");'
-        + '      continue;'
-        + '    }'
-        + '    try {'
-        + '      Write-Host ("DELETE: " + $p.LocalPath + " (activity: " + $activity + ")");'
-        + '      Remove-CimInstance -InputObject $p -ErrorAction Stop;'
-        + '      $deleted++;'
-        + '    } catch {'
-        + '      Write-Host ("ERR delete " + $p.LocalPath + ": " + $_.Exception.Message);'
-        + '      $errors++;'
-        + '    }'
-        + '  }'
-        + '  $after = (Get-PSDrive C).Free;'
-        + '  $freed = [int64]($after - $before); if ($freed -lt 0) { $freed = 0 }'
-        + '  Write-Host ("MAINTCTL_DELETED:" + $deleted);'
-        + '  Write-Host ("MAINTCTL_ERRORS:" + $errors);'
-        + '  Write-Host ("MAINTCTL_FREED:" + $freed);'
-        + '  Write-Host ("MAINTCTL_EXIT:0");'
-        + '} catch {'
-        + '  Write-Host ("MAINTCTL_ERR:" + $_.Exception.Message);'
-        + '  Write-Host ("MAINTCTL_EXIT:1");'
-        + '  exit 1;'
-        + '}';
-}
-
+// Profils utilisateurs : le poste télécharge DelProf2.exe depuis le serveur
+// MeshCentral (lien à usage unique), vérifie son empreinte, le lance avec
+// les réglages choisis dans l'interface puis le supprime.
 function doProfilesTask(data, profileDays, cb) {
-    dbg('doProfilesTask (native) start days=' + profileDays);
-    var script = buildPsProfileClean(profileDays, PROFILE_SKIP);
-    runPowerShell(script, 30 * 60 * 1000, function (ok, _bytes, log) {
-        var deletedM = (log || '').match(/MAINTCTL_DELETED:(\d+)/);
-        var errorsM = (log || '').match(/MAINTCTL_ERRORS:(\d+)/);
-        var freedM = (log || '').match(/MAINTCTL_FREED:(\d+)/);
-        var exitM = (log || '').match(/MAINTCTL_EXIT:(-?\d+)/);
-        var deleted = deletedM ? parseInt(deletedM[1], 10) : 0;
-        var errors = errorsM ? parseInt(errorsM[1], 10) : 0;
-        var freed = freedM ? parseInt(freedM[1], 10) : 0;
-        var exitCode = exitM ? parseInt(exitM[1], 10) : -1;
-        var success = ok && exitCode === 0;
-        dbg('doProfilesTask DONE ok=' + success + ' deleted=' + deleted + ' errors=' + errors + ' freed=' + freed);
-        dbg('doProfilesTask FULL LOG:\r\n' + (log || ''));
-        cb(success, freed, deleted, log);
+    var fs = require('fs');
+    var listOnly = data.profileMode === 'list';
+    dbg('doProfilesTask (DelProf2) days=' + profileDays + ' mode=' + (listOnly ? 'list' : 'delete'));
+    if (!data.delprof2Url) {
+        return cb(false, 0, 'DelProf2 non fourni par le serveur', 'MAINTCTL_ERR:lien de téléchargement absent', null);
+    }
+    var tmpRoot = (process.env.TEMP || process.env.TMP || 'C:\\Windows\\Temp');
+    var exe = tmpRoot + '\\maintctl_delprof_' + Date.now() + '.exe';
+    downloadFile(data.delprof2Url, exe, function (err) {
+        if (err) {
+            try { fs.unlinkSync(exe); } catch (_) {}
+            return cb(false, 0, 'téléchargement de DelProf2 impossible', 'MAINTCTL_ERR:' + err, null);
+        }
+        runDelprof2(exe, buildDelprof2Args(profileDays, listOnly), data.delprof2Sha256 || '', 60 * 60 * 1000, function (exitCode, freed, log) {
+            try { fs.unlinkSync(exe); } catch (_) {}
+            var details = parseDelprof2Output(log);
+            details.mode = listOnly ? 'list' : 'delete';
+            details.days = profileDays;
+            var fatalM = (log || '').match(/MAINTCTL_ERR:([^\r\n]*)/);
+            var fatal = fatalM ? fatalM[1] : '';
+            if (!fatal && exitCode !== 0) fatal = 'DelProf2 a terminé avec le code ' + exitCode;
+            var note;
+            if (fatal) note = fatal;
+            else if (listOnly) note = details.candidates.length + ' à supprimer';
+            else note = details.deleted.length + ' supprimé(s)' + (details.errors.length ? ' · ' + details.errors.length + ' erreur(s)' : '');
+            var ok = !fatal && !details.errors.length;
+            dbg('doProfilesTask DONE ok=' + ok + ' note=' + note);
+            cb(ok, listOnly ? 0 : freed, note, log, details);
+        });
     });
 }
 
@@ -1132,9 +1126,16 @@ function doClean(data) {
     var profileDays = data.profileDays || 90;
     var results = {};
     var idx = 0;
+    var current = '';
+    // Signe de vie toutes les minutes pendant les tâches longues (DISM,
+    // profils) : le serveur ne les marque plus « abandonnées » au bout de 10 min.
+    var heartbeat = setInterval(function () {
+        reply({ pluginaction: 'cleanHeartbeat', dispatchId: data.dispatchId, task: current });
+    }, 60 * 1000);
 
     function next() {
         if (idx >= tasks.length) {
+            clearInterval(heartbeat);
             reply({
                 pluginaction: 'cleanComplete',
                 dispatchId: data.dispatchId,
@@ -1144,13 +1145,13 @@ function doClean(data) {
             return;
         }
         var t = tasks[idx++];
+        current = t;
         if (t === 'profiles') {
-            return doProfilesTask(data, profileDays, function (ok, bytes, removed, log) {
-                var note = (removed != null) ? String(removed) : '';
-                results[t] = { ok: ok, bytes: bytes, note: note, logTail: (log || '').slice(-1500) };
+            return doProfilesTask(data, profileDays, function (ok, bytes, note, log, details) {
+                results[t] = { ok: ok, bytes: bytes, note: note, details: details || undefined, logTail: (log || '').slice(-1500) };
                 reply({
                     pluginaction: 'cleanProgress', dispatchId: data.dispatchId,
-                    task: t, ok: ok, bytes: bytes, note: note
+                    task: t, ok: ok, bytes: bytes, note: note, details: details || undefined
                 });
                 next();
             });
