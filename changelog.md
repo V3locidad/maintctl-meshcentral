@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.15.2
+
+- Nettoyage : la colonne des tâches coupait son contenu sans pouvoir défiler, si bien que l’option « Simulation : lister sans supprimer » et le nombre de jours restaient invisibles sur la plupart des écrans. Ces réglages apparaissent maintenant juste sous « Profils utilisateurs anciens » dès que la tâche est cochée, et la liste des tâches défile si nécessaire.
+
 ## 0.15.1
 
 - Nettoyage : quand de nombreux postes étaient lancés, le tableau des résultats écrasait la liste des postes et les tâches de nettoyage, qui devenaient invisibles. Elles gardent désormais une hauteur utile ; l’onglet défile jusqu’aux résultats au lancement, et un bouton « Masquer » referme le tableau.

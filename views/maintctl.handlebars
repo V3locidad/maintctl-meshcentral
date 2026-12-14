@@ -330,8 +330,12 @@
     #panel-clean.active { overflow-y:auto; }
     #panel-clean .cols { flex:1 0 400px; min-height:400px; }
   }
-  .profileOpts { display:grid; gap:7px; padding:10px 0 14px 24px; border-bottom:1px solid #edf1f6; font-size:12px; }
-  .profileOpts.disabled { opacity:.55; }
+  /* La liste des tâches défile si la colonne est plus courte que son contenu. */
+  #panel-clean .col.tasks .taskGroup { flex:1 1 auto; min-height:0; overflow-y:auto; }
+  #panel-clean .taskGroup > label { padding:11px 0; }
+  .profileOpts { display:grid; gap:7px; margin:0 0 4px 24px; padding:10px 12px; border-radius:7px; background:#f5f8fc; font-size:12px; }
+  .profileOpts[hidden] { display:none; }
+  .profileOpts .simOpt { font-weight:600; color:var(--ink); }
   .profileOpts label { display:flex; gap:6px; align-items:center; cursor:pointer; }
   .profileOpts #profileDays { width:70px; min-height:28px; padding:3px 6px; }
   .profileOpts .desc { color:var(--muted); font-size:11px; }
@@ -424,11 +428,11 @@
             <div class="desc">Avec DelProf2 (Helge Klein), téléchargé et lancé automatiquement sur chaque poste.</div>
           </div>
         </label>
-        <div class="profileOpts" id="profileOpts">
+        <div class="profileOpts" id="profileOpts" hidden>
+          <label class="simOpt"><input type="checkbox" id="profileSimulate"> Simulation : lister sans supprimer</label>
           <div>Inactifs depuis plus de
             <input id="profileDays" type="number" value="90" min="7" max="3650"> jours</div>
-          <label><input type="checkbox" id="profileSimulate"> Simulation : lister sans supprimer</label>
-          <div class="desc">Protégés : Administrator, Administrateur, admin, maintenance, comptes système et sessions ouvertes.</div>
+          <div class="desc">Jamais supprimés : admin, Administrateur, maintenance, comptes système, sessions ouvertes.</div>
           <div class="desc" id="delprof2Status"></div>
         </div>
       </div>
@@ -1133,8 +1137,16 @@ function loadDelprof2Status() {
   }).catch(function () {});
 }
 
-function updateProfileOpts() {
-  document.getElementById('profileOpts').classList.toggle('disabled', !document.getElementById('profilesCheck').checked);
+// Les réglages des profils (simulation, jours) apparaissent sous la tâche
+// dès qu'elle est cochée, et la liste défile pour les montrer en entier.
+function updateProfileOpts(reveal) {
+  var opts = document.getElementById('profileOpts');
+  opts.hidden = !document.getElementById('profilesCheck').checked;
+  if (opts.hidden || !reveal) return;
+  var list = opts.parentNode;
+  if (!list || !list.getBoundingClientRect) return;
+  var box = list.getBoundingClientRect(), r = opts.getBoundingClientRect();
+  if (r.bottom > box.bottom) list.scrollTop += r.bottom - box.bottom + 8;
 }
 
 function profileDetailsHtml(t) {
@@ -1523,7 +1535,7 @@ document.getElementById('devActRemove').addEventListener('click', function () { 
 
 document.getElementById('refreshBtn').addEventListener('click', refreshAgents);
 document.getElementById('runBtn').addEventListener('click', runClean);
-document.getElementById('profilesCheck').addEventListener('change', updateProfileOpts);
+document.getElementById('profilesCheck').addEventListener('change', function () { updateProfileOpts(true); });
 document.getElementById('resultsHideBtn').addEventListener('click', function () { document.getElementById('results').style.display = 'none'; });
 document.getElementById('resultsBody').addEventListener('click', function (e) {
   var btn = e.target && e.target.closest ? e.target.closest('.profDetailBtn') : null;

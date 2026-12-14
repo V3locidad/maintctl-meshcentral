@@ -131,3 +131,13 @@ test('connection search filters sessions, conflicts and decisions without losing
   assert.match(h.el('multiLoginSessions').innerHTML,/bob/);assert.doesNotMatch(h.el('multiLoginSessions').innerHTML,/alice/);
   assert.doesNotMatch(h.el('multiLoginConflicts').innerHTML,/alice/);assert.doesNotMatch(h.el('multiLoginEvents').innerHTML,/alice/);
 });
+test('profile options appear once the profile task is ticked and simulation reaches the run request', async()=>{
+  const h=ui();assert.equal(h.el('profileOpts').hidden,true);
+  h.el('profilesCheck').checked=true;await h.el('profilesCheck').emit('change');assert.equal(h.el('profileOpts').hidden,false);
+  h.sandbox.selected={a:true};h.tasks[3].checked=true;h.el('profileSimulate').checked=true;h.el('profileDays').value='120';
+  h.sandbox.window.confirm=()=>true;h.sandbox.runClean();
+  const run=h.requests.find(r=>r.url.includes('action=run'));assert.ok(run,'run request expected');
+  const payload=JSON.parse(decodeURIComponent(run.url.split('payload=')[1]));
+  assert.deepEqual(payload,{nodes:['a'],tasks:['profiles'],profileDays:120,profileMode:'list'});
+  h.el('profilesCheck').checked=false;await h.el('profilesCheck').emit('change');assert.equal(h.el('profileOpts').hidden,true);
+});
